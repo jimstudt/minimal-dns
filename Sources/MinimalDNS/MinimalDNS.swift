@@ -54,7 +54,7 @@ public actor MinimalDNS {
             throw Error.emptyName
         }
 
-        let request = DNSRequest(name: name.toLabels, questions: questions)
+        let request = DNSRequest(name: try toIdnaLabels(unicode: name), questions: questions)
         _ = request
 
         if let (servedFromCache, expires) = cachedResults[request] {

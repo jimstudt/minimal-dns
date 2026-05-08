@@ -11,9 +11,12 @@ import Glibc
 
 public actor MinimalDNS {
     private static let sharedTask = Task {
-        try MinimalDNS(
+        var logger = Logger(label: "MinimalDNS")
+        logger.logLevel = .notice
+        
+        return try MinimalDNS(
             servers: ["8.8.8.8"],   // No 1.1.1.1 until TCP fall back, they have a problem spuriously returning TC
-            logger: Logger(label: "MinimalDNS")
+            logger: logger
         )
     }
 

@@ -12,13 +12,13 @@ It basically does what I need and not anything more.
 - Supports Unicode names, it does the IDNA 2008/Unicode #46 translation to the A-Label format.
 
 Example:
-``
+````
   let dnsServer = try MinimalDNS(servers: [8.8.8.8], logger: myLogger)
   async let result = try await dnsServer.lookupIPv4( "My.høst.eu")
   async let result2 = try await dnsServer.lookupIPv4( "your.høst.eu")
   ...
   print( "Our hosts are \(try await result) and \(try await result2)")
-``
+````
 ## TODO
 
 - add a TCP fallback, but that gets a lot more state than I like.

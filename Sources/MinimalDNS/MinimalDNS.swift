@@ -325,8 +325,14 @@ public actor Resolver {
     private static func openSocket(server: String) throws -> FileDescriptor {
         var hints = addrinfo()
         hints.ai_family = AF_UNSPEC
-        hints.ai_socktype = SOCK_DGRAM
-        hints.ai_protocol = IPPROTO_UDP
+
+	#if os(Linux)
+	    hints.ai_socktype = Int32(SOCK_DGRAM.rawValue)
+	    hints.ai_protocol = Int32(IPPROTO_UDP)
+	#else
+	    hints.ai_socktype = SOCK_DGRAM
+	    hints.ai_protocol = IPPROTO_UDP
+        #endif
 
         var infoPointer: UnsafeMutablePointer<addrinfo>?
         let lookupStatus = server.withCString { serverName in
@@ -334,7 +340,7 @@ public actor Resolver {
                 getaddrinfo(serverName, port, &hints, &infoPointer)
             }
         }
-
+	
         guard lookupStatus == 0, let firstInfo = infoPointer else {
             throw Error.unableToFindServer(server)
         }
@@ -463,7 +469,7 @@ public actor Resolver {
                     }
                     return 0
                 }
-                
+
                 guard sentCount >= 0 else {
                     if !Task.isCancelled {
                         logger.error("resolver socket write failed: \(Self.errorDescription(errno: errno))")

@@ -1,5 +1,11 @@
 #  README – MinimalDNS
 
+> **⚠️ Not for public consumption.** This package is published only so it can be
+> pulled in as a dependency for Debian packaging of `mailecule`. It is **not ready
+> for any sort of use**, has no stability guarantees, and will change or break
+> without warning. Nobody should waste time looking at it or depending on it. If
+> you need a DNS client, use something else.
+
 MinimalDNS is a Swift Concurrency friendly DNS client built on top of Unix sockets for simplicity.
 It basically does what I need and not anything more.
 
@@ -29,4 +35,8 @@ Example:
   them now and only check against the non-error encodings. See: [Unicode #46](https://unicode.org/reports/tr46/#Testing_Conformance)
 - Dang those UTS #46 tables are big. Think about how to shrink. Does InlineArray 
   help them?
+
+## License
+
+MIT. See [LICENSE](LICENSE).
 

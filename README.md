@@ -1,7 +1,7 @@
 #  README – MinimalDNS
 
 > **⚠️ Not for public consumption.** This package is published only so it can be
-> pulled in as a dependency for Debian packaging of `mailecule`. It is **not ready
+> pulled in ato some other private packages. It is **not ready
 > for any sort of use**, has no stability guarantees, and will change or break
 > without warning. Nobody should waste time looking at it or depending on it. If
 > you need a DNS client, use something else.
@@ -12,7 +12,7 @@ It basically does what I need and not anything more.
 - Make a MinimalDNS actor which talks to a set of DNS servers. We expect these to either be
   recursive or authoritative for the question we ask. We do not do resolution.
 - UDP only. This is catastrophic if you think you are going to use 1.1.1.1 from CloudFlare, they
-  have spuricous TC error codes which you aren't noticing because your existing client falls back
+  have spurious TC error codes which you aren't noticing because your existing client falls back
   to TCP.
 - Supports retry and timeout.
 - Supports Unicode names, it does the IDNA 2008/Unicode #46 translation to the A-Label format.
@@ -33,8 +33,8 @@ Example:
   bit of a problem if they hit a wildcard domain, they will show as hits.
   Work through that eventually. The IdnaTests cover those cases, but I ignore
   them now and only check against the non-error encodings. See: [Unicode #46](https://unicode.org/reports/tr46/#Testing_Conformance)
-- Dang those UTS #46 tables are big. Think about how to shrink. Does InlineArray 
-  help them?
+- An API where we swear with are a-lable,u-label, or regular old ascii? Then we 
+  can skip the idna2008 unicode mapping?
 
 ## License
 

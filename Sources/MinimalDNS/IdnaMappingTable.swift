@@ -8,8 +8,7 @@ enum IdnaMappingAction: Sendable, Equatable {
     case disallowed
 }
 
-struct IdnaMappingTableEntry: Sendable, Equatable {
-    let range: ClosedRange<UInt32>
+struct IdnaMapping: Sendable, Equatable {
     let action: IdnaMappingAction
     let isNV8: Bool
     let isXV8: Bool
@@ -187,9 +186,9 @@ func mapIDNA(_ input: String) throws -> String {
     var normalizedScalars = String.UnicodeScalarView()
 
     for scalar in input.unicodeScalars {
-        let entry = try idnaMappingEntry(for: scalar)
+        let mapping = try IdnaMapping(for: scalar)
 
-        switch entry.action {
+        switch mapping.action {
         case .valid:
             normalizedScalars.append(scalar)
         case .mapped(let bytes), .deviation(let bytes):
@@ -204,37 +203,3 @@ func mapIDNA(_ input: String) throws -> String {
     return String(normalizedScalars)
 }
 
-private func idnaMappingEntry(for scalar: UnicodeScalar) throws -> IdnaMappingTableEntry {
-    let chunkIndex = Int(scalar.value / 0x400)
-
-    guard chunkIndex >= 0, chunkIndex < IdnaMappingTable.count else {
-        throw IdnaMappingTableError.invalidCharacter(scalar)
-    }
-    let chunk = IdnaMappingTable[chunkIndex]
-
-    guard !chunk.isEmpty else {
-        throw IdnaMappingTableError.invalidCharacter(scalar)
-    }
-
-    var low = 0
-    var high = chunk.count - 1
-
-    while low <= high {
-        let mid = low + (high - low) / 2
-        let entry = chunk[mid]
-
-        if scalar.value < entry.range.lowerBound {
-            high = mid - 1
-            continue
-        }
-
-        if scalar.value > entry.range.upperBound {
-            low = mid + 1
-            continue
-        }
-
-        return entry
-    }
-
-    throw IdnaMappingTableError.invalidCharacter(scalar)
-}

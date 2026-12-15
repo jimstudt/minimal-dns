@@ -1,6 +1,5 @@
 import Dispatch
 import Foundation
-import AsyncAlgorithms
 import SystemPackage
 import Logging
 
@@ -186,18 +185,20 @@ public actor MinimalDNS {
 
 
 public actor Resolver {
-    typealias QueuedRequest = (
-        request: DNSRequest,
-        timeoutAt: Date,
-        continuation: PendingRequests.CompletionHandler
-    )
+    private struct PendingRequest {
+        let deadline: ContinuousClock.Instant
+        let continuation: CheckedContinuation<Response, Never>
+    }
 
-    let logger : Logger
-    let queue = AsyncChannel<QueuedRequest>()
-    let serverName : String
-    let writer: Task<Void, Never>
-    let pending : PendingRequests
-    
+    private let logger: Logger
+    private let socket: FileDescriptor
+    private let io = DispatchQueue(label: "MinimalDNS.UDP")
+    private let reader: DispatchSourceRead
+    private var pending: [UInt16: PendingRequest] = [:]
+    private var transactionIDs = TransactionIDs()
+    private var reaper: Task<Void, Never>?
+    private var wakeup: ContinuousClock.Instant?
+
     enum Error : Swift.Error {
         case unableToFindServer(String)
         case socketOpenFailed(Errno)
@@ -211,117 +212,121 @@ public actor Resolver {
         case shutdown
     }
     
-    public actor PendingRequests {
-        public typealias CompletionHandler = CheckedContinuation<Response, Never>
-        typealias PendingRequest = (timeoutAt: Date, continuation: CompletionHandler)
-        var pending : [UInt16: PendingRequest] = [:]
-        var reaper: Task<Void, Never>? = nil
-
-        var earliestTimeout: Date? {
-            pending.values.map(\.timeoutAt).min()
-        }
-
-        var timedOutTransactionIDs: [UInt16] {
-            let now = Date()
-            return pending.compactMap { transactionID, pendingRequest in
-                pendingRequest.timeoutAt <= now ? transactionID : nil
-            }
-        }
-
-        deinit {
-            reaper?.cancel()
-            for (_, pendingRequest) in pending {
-                Task.detached {
-                    pendingRequest.continuation.resume( returning: .shutdown )
-                }
-            }
-        }
-        
-        public func add (_ completion: CompletionHandler, transactionID: UInt16, timeoutAt: Date) {
-            if pending[transactionID] != nil {
-                fatalError("duplicate transactionID: \(transactionID)")
-            }
-            pending[transactionID] = (timeoutAt: timeoutAt, continuation: completion)
-            if reaper == nil || timeoutAt == earliestTimeout {
-                startReaper()
-            }
-        }
-        public func complete(response: DNSResponse) {
-            let transactionID = response.transactionID
-            let removedWasEarliest = pending[transactionID]?.timeoutAt == earliestTimeout
-            if let pendingRequest = pending.removeValue(forKey: transactionID) {
-                Task.detached {
-                    pendingRequest.continuation.resume(returning: .result(response))
-                }
-                if removedWasEarliest {
-                    startReaper()
-                }
-            }
-        }
-
-        private func startReaper() {
-            reaper?.cancel()
-
-            guard let earliestTimeout else {
-                reaper = nil
-                return
-            }
-
-            reaper = Task { [weak self] in
-                let delay = max(earliestTimeout.timeIntervalSinceNow, 0)
-                let nanoseconds = UInt64(delay * 1_000_000_000)
-
-                do {
-                    try await Task.sleep(nanoseconds: nanoseconds)
-                } catch {
-                    return
-                }
-
-                await self?.reapTimedOutRequests()
-            }
-        }
-
-        private func reapTimedOutRequests() {
-            reaper = nil
-
-            for transactionID in timedOutTransactionIDs {
-                if let pendingRequest = pending.removeValue(forKey: transactionID) {
-                    Task.detached {
-                        pendingRequest.continuation.resume(returning: .timeout)
-                    }
-                }
-            }
-
-            startReaper()
-        }
-    }
-    
-    public init( server: String = "8.8.8.8", logger: Logger) throws {
+    public init(server: String = "8.8.8.8", logger: Logger) throws {
         try self.init(server: server, port: 53, logger: logger)
     }
 
     init(server: String, port: UInt16, logger: Logger) throws {
         self.logger = logger
-        self.serverName = server
-        let pending = PendingRequests()
-        self.pending = pending
         let socket = try Self.openSocket(server: server, port: port)
-        self.writer = Self.makeWriter(socket: socket, pending: pending, queue: queue, logger: logger)
+        self.socket = socket
+        let reader = DispatchSource.makeReadSource(fileDescriptor: socket.rawValue, queue: io)
+        self.reader = reader
+        let receive: @Sendable (DNSResponse) -> Void = { [weak self] response in
+            Task { await self?.complete(response) }
+        }
+        reader.setEventHandler {
+            Self.readAvailable(socket: socket, logger: logger, receive: receive)
+        }
+        reader.setCancelHandler { try? socket.close() }
+        reader.activate()
     }
 
-    deinit {
-        queue.finish()
-        writer.cancel()
+    isolated deinit {
+        // The cancellation handler runs on the serial I/O queue after queued sends.
+        reader.cancel()
+        reaper?.cancel()
+        for request in pending.values {
+            request.continuation.resume(returning: .shutdown)
+        }
     }
-    
-    public func resolve( _ request: DNSRequest, timeout: Float = 0.750) async -> Response {
-        // Keep the channel open until the writer has handed off this continuation.
+
+    struct TransactionIDs {
+        var next: UInt16 = 0
+
+        mutating func allocate(isPending: (UInt16) -> Bool) -> UInt16? {
+            let start = next
+            repeat {
+                let id = next
+                next &+= 1
+                if !isPending(id) { return id }
+            } while next != start
+            return nil
+        }
+    }
+
+    public func resolve(_ request: DNSRequest, timeout: Float = 0.750) async -> Response {
+        guard timeout.isFinite, timeout > 0 else { return .timeout }
+        guard let id = transactionIDs.allocate(isPending: { pending[$0] != nil }) else {
+            return .timeout
+        }
+
+        let deadline = ContinuousClock.now + .seconds(min(Double(timeout), Double(Int32.max)))
+        let packet = makeUDPRequestPacketContents(
+            transactionId: id,
+            flags: [.recursionDesired],
+            name: request.name,
+            questions: request.questions.sorted()
+        )
+        logger.debug("resolver sending DNS query: \(request)")
+#if PACKET_LOGGING
+        logger.debug("resolver request packet \(Self.hexDump(packet))")
+#endif
+        // Both the reader and the timer refer back to the resolver weakly.
         defer { withExtendedLifetime(self) {} }
         return await withCheckedContinuation { continuation in
-            Task {
-                let timeoutAt = Date().addingTimeInterval(TimeInterval(timeout))
-                await queue.send((request: request, timeoutAt: timeoutAt, continuation: continuation))
+            pending[id] = PendingRequest(deadline: deadline, continuation: continuation)
+            scheduleReaper(at: deadline)
+            io.async { [weak self, socket, logger] in
+                guard ContinuousClock.now < deadline else { return }
+                if let error = Self.sendPacket(packet, socket: socket) {
+                    logger.error("resolver socket write failed: \(error)")
+                    Task { await self?.sendFailed(id: id, deadline: deadline) }
+                }
             }
+        }
+    }
+
+    private func sendFailed(id: UInt16, deadline: ContinuousClock.Instant) {
+        // A delayed failure must not finish a newer request using the same ID.
+        guard pending[id]?.deadline == deadline else { return }
+        complete(DNSResponse(transactionID: id, rawFlags: 0, flags: [], code: .serverFailure))
+    }
+
+    private func complete(_ response: DNSResponse) {
+        guard let request = pending.removeValue(forKey: response.transactionID) else { return }
+        request.continuation.resume(returning: .result(response))
+        // An early wakeup is cheaper than rescanning pending on every reply.
+        if pending.isEmpty {
+            reaper?.cancel()
+            reaper = nil
+            wakeup = nil
+        }
+    }
+
+    private func scheduleReaper(at deadline: ContinuousClock.Instant) {
+        if let wakeup, wakeup <= deadline { return }
+        reaper?.cancel()
+        wakeup = deadline
+        reaper = Task { [weak self] in
+            do {
+                try await Task.sleep(until: deadline, clock: .continuous)
+            } catch { return }
+            await self?.reapTimedOutRequests()
+        }
+    }
+
+    private func reapTimedOutRequests() {
+        guard !Task.isCancelled else { return }
+        reaper = nil
+        wakeup = nil
+        let now = ContinuousClock.now
+        let expired = pending.compactMap { id, request in request.deadline <= now ? id : nil }
+        for id in expired {
+            pending.removeValue(forKey: id)?.continuation.resume(returning: .timeout)
+        }
+        if let next = pending.values.lazy.map(\.deadline).min() {
+            scheduleReaper(at: next)
         }
     }
 
@@ -399,7 +404,7 @@ public actor Resolver {
 #endif
     }
 
-    private static func readAvailable(socket: FileDescriptor, pending: PendingRequests, logger: Logger) {
+    private static func readAvailable(socket: FileDescriptor, logger: Logger, receive: (DNSResponse) -> Void) {
         var buffer = [UInt8](repeating: 0, count: 4096)
 
         // Bound each turn so a continuous stream of replies cannot starve writes or shutdown.
@@ -425,88 +430,17 @@ public actor Resolver {
             logger.debug("resolver packet \(Self.hexDump(packet))")
             logger.debug("resolver response \(response)")
 #endif
-            Task {
-                await pending.complete(response: response)
-            }
+            receive(response)
         }
     }
 
-    private static func sendPacket(_ packet: [UInt8], socket: FileDescriptor, on io: DispatchQueue) async -> Errno? {
-        await withCheckedContinuation { continuation in
-            io.async {
-                let error: Errno? = packet.withUnsafeBytes { bytes in
-                    while send(socket.rawValue, bytes.baseAddress, bytes.count, 0) < 0 {
-                        let error = errno
-                        if error != EINTR { return Errno(rawValue: error) }
-                    }
-                    return nil
-                }
-                continuation.resume(returning: error)
+    private static func sendPacket(_ packet: [UInt8], socket: FileDescriptor) -> Errno? {
+        packet.withUnsafeBytes { bytes in
+            while send(socket.rawValue, bytes.baseAddress, bytes.count, 0) < 0 {
+                let error = errno
+                if error != EINTR { return Errno(rawValue: error) }
             }
-        }
-    }
-
-    private static func makeWriter(
-        socket: FileDescriptor,
-        pending: PendingRequests,
-        queue: AsyncChannel<QueuedRequest>,
-        logger: Logger
-    ) -> Task<Void, Never> {
-        Task.detached {
-            // The writer owns the source and awaits each send. Cancellation cannot
-            // close the descriptor until both the last send and read handler finish.
-            let io = DispatchQueue(label: "MinimalDNS.UDP")
-            let reader = DispatchSource.makeReadSource(fileDescriptor: socket.rawValue, queue: io)
-            reader.setEventHandler {
-                readAvailable(socket: socket, pending: pending, logger: logger)
-            }
-            reader.setCancelHandler { try? socket.close() }
-            reader.activate()
-            defer { reader.cancel() }
-
-            var nextTransactionID: UInt16 = 0
-
-            for await queuedRequest in queue {
-                if Task.isCancelled { return }
-
-                let request = queuedRequest.request
-                let transactionID = nextTransactionID
-                nextTransactionID &+= 1
-
-                await pending.add(
-                    queuedRequest.continuation,
-                    transactionID: transactionID,
-                    timeoutAt: queuedRequest.timeoutAt
-                )
-
-                let packet = makeUDPRequestPacketContents(
-                    transactionId: transactionID,
-                    flags: [.recursionDesired],
-                    name: request.name,
-                    questions: request.questions.sorted()
-                )
-
-                logger.debug("resolver sending DNS query: \(request)")
-#if PACKET_LOGGING
-                logger.debug("resolver request packet \(Self.hexDump(packet))")
-#endif
-                
-                if let error = await sendPacket(packet, socket: socket, on: io) {
-                    logger.error("resolver socket write failed: \(error)")
-                    await pending.complete(
-                        response: DNSResponse(
-                            transactionID: transactionID,
-                            rawFlags: 0,
-                            flags: [],
-                            code: .serverFailure
-                        )
-                    )
-                    continue
-                }
-#if PACKET_LOGGING
-                logger.debug("resolver sent \(packet.count) bytes")
-#endif
-            }
+            return nil
         }
     }
 

@@ -11,16 +11,14 @@ let package = Package(
     ],
     dependencies: [
         .package(url: "https://github.com/apple/swift-log.git", from: "1.5.0"),
-        .package(url: "https://github.com/apple/swift-system.git", from: "1.6.1"),
-        .package(url: "https://github.com/apple/swift-async-algorithms.git", from: "1.0.0")
+        .package(url: "https://github.com/apple/swift-system.git", from: "1.6.1")
     ],
     targets: [
         .target(
             name: "MinimalDNS",
             dependencies: [
                 .product(name: "Logging", package: "swift-log"),
-                .product(name: "SystemPackage", package: "swift-system"),
-                .product(name: "AsyncAlgorithms", package: "swift-async-algorithms")
+                .product(name: "SystemPackage", package: "swift-system")
             ],
             plugins: [
                 "IngestTable46"

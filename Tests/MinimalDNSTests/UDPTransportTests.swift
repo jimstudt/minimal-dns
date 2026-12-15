@@ -42,6 +42,62 @@ struct UDPTransportTests {
         return UInt16(bigEndian: address.sin_port)
     }
 
+    private func receiveQuery(_ server: Int32, from client: inout sockaddr_in) async throws -> [UInt8] {
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        var packet = [UInt8](repeating: 0, count: 512)
+        let deadline = ContinuousClock.now + .seconds(2)
+        var count = -1
+        repeat {
+            count = withAddress(&client) { ptr, _ in
+                recvfrom(server, &packet, 512, Int32(MSG_DONTWAIT), ptr, &length)
+            }
+            if count >= 0 { break }
+            try #require(errno == EAGAIN || errno == EWOULDBLOCK)
+            try await Task.sleep(for: .milliseconds(2))
+        } while ContinuousClock.now < deadline
+        try #require(count >= 12)
+        return Array(packet.prefix(count))
+    }
+
+    @Test
+    func transactionIDWraparound() {
+        var ids = Resolver.TransactionIDs(next: .max)
+        #expect(ids.allocate { _ in false } == .max)
+        #expect(ids.allocate { $0 == 0 || $0 == 1 } == 2)
+        #expect(ids.allocate { _ in true } == nil)
+        #expect(ids.allocate { _ in false } == 3)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func concurrentRepliesAndTimeout() async throws {
+        let server = try udpSocket()
+        defer { close(server) }
+        let resolver = try Resolver(server: "127.0.0.1", port: bindLoopback(server),
+                                    logger: Logger(label: "UDPTransportTests"))
+        let request = DNSRequest(name: ["example", "test"], questions: [.init(recordType: .a)])
+        var client = sockaddr_in()
+        async let first = resolver.resolve(request, timeout: 3)
+        var firstPacket = try await receiveQuery(server, from: &client)
+        async let dropped = resolver.resolve(request, timeout: 0.1)
+        _ = try await receiveQuery(server, from: &client)
+        async let last = resolver.resolve(request, timeout: 3)
+        var lastPacket = try await receiveQuery(server, from: &client)
+
+        lastPacket[2] |= 0x80
+        firstPacket[2] |= 0x80
+        firstPacket[3] = 3 // NXDOMAIN
+        for packet in [lastPacket, firstPacket] {
+            let sent = withAddress(&client) { sendto(server, packet, packet.count, 0, $0, $1) }
+            try #require(sent == packet.count)
+        }
+        guard case .result(let a) = await first, case .nameError = a.code,
+              case .result(let b) = await last, case .success = b.code,
+              case .timeout = await dropped else {
+            Issue.record("Concurrent requests received the wrong replies or timeout")
+            return
+        }
+    }
+
     @Test(.timeLimit(.minutes(1)))
     func idleResolversAllowTimeouts() async throws {
         let server = try udpSocket()
@@ -63,7 +119,6 @@ struct UDPTransportTests {
         let server = try udpSocket()
         defer { close(server) }
         let port = try bindLoopback(server)
-        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
         var client = sockaddr_in()
         do {
             let resolver = try Resolver(server: "127.0.0.1", port: port,
@@ -80,23 +135,13 @@ struct UDPTransportTests {
 
             let request = DNSRequest(name: ["example", "test"], questions: questions)
             async let response = resolver.resolve(request, timeout: 3)
-            var packet = [UInt8](repeating: 0, count: 512)
-            let deadline = ContinuousClock.now + .seconds(2)
-            var count = -1
-            repeat {
-                count = withAddress(&client) { ptr, _ in
-                    recvfrom(server, &packet, 512, Int32(MSG_DONTWAIT), ptr, &length)
-                }
-                if count >= 0 { break }
-                try #require(errno == EAGAIN || errno == EWOULDBLOCK)
-                try await Task.sleep(for: .milliseconds(2))
-            } while ContinuousClock.now < deadline
-            try #require(count >= 12)
+            var packet = try await receiveQuery(server, from: &client)
 
             // An empty datagram must not shut down the reader.
             let empty = withAddress(&client) { sendto(server, &packet, 0, 0, $0, $1) }
             try #require(empty == 0)
             packet[2] |= 0x80
+            let count = packet.count
             let sent = withAddress(&client) { sendto(server, &packet, count, 0, $0, $1) }
             try #require(sent == count)
             guard case .result(let reply) = await response, case .success = reply.code else {

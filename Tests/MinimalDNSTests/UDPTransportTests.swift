@@ -1,3 +1,4 @@
+import Dispatch
 import Logging
 import Testing
 @testable import MinimalDNS
@@ -29,10 +30,11 @@ private func withAddress<T>(_ address: inout sockaddr_in,
 
 @Suite
 struct UDPTransportTests {
-    private func bindLoopback(_ server: Int32) throws -> UInt16 {
+    private func bindLoopback(_ server: Int32, port: UInt16 = 0) throws -> UInt16 {
         var address = sockaddr_in()
         address.sin_family = sa_family_t(AF_INET)
         address.sin_addr.s_addr = INADDR_LOOPBACK.bigEndian
+        address.sin_port = port.bigEndian
         let bound = withAddress(&address) { bind(server, $0, $1) }
         try #require(bound == 0)
         var length = socklen_t(MemoryLayout<sockaddr_in>.size)
@@ -60,6 +62,47 @@ struct UDPTransportTests {
     }
 
     @Test
+    func hostnameInitialization() async throws {
+        _ = try await MinimalDNS(servers: ["localhost"], logger: Logger(label: "UDPTransportTests"))
+    }
+
+    @Test
+    func cancelledSocketSetupClosesDescriptor() async throws {
+        let fd = try udpSocket()
+        let port = try bindLoopback(fd)
+        let (started, signal) = AsyncStream<Void>.makeStream()
+        let finish = DispatchSemaphore(value: 0)
+        let setup = Task {
+            try await Resolver.openSocketAsync {
+                signal.yield(())
+                // Only the blocking setup queue waits here.
+                finish.wait()
+                return .init(rawValue: fd)
+            }
+        }
+        for await _ in started { break }
+        setup.cancel()
+        finish.signal()
+        await #expect(throws: CancellationError.self) { try await setup.value }
+
+        let probe = try udpSocket()
+        defer { close(probe) }
+        let rebound = try bindLoopback(probe, port: port)
+        #expect(rebound == port)
+    }
+
+    @Test
+    func setupFailureReachesCaller() async throws {
+        let invalid = "invalid::address::"
+        do {
+            _ = try await MinimalDNS(servers: [invalid], logger: Logger(label: "UDPTransportTests"))
+            Issue.record("Expected invalid server to fail during initialization")
+        } catch Resolver.Error.unableToFindServer(let server) {
+            #expect(server == invalid)
+        }
+    }
+
+    @Test
     func transactionIDWraparound() {
         var ids = Resolver.TransactionIDs(next: .max)
         #expect(ids.allocate { _ in false } == .max)
@@ -72,7 +115,7 @@ struct UDPTransportTests {
     func concurrentRepliesAndTimeout() async throws {
         let server = try udpSocket()
         defer { close(server) }
-        let resolver = try Resolver(server: "127.0.0.1", port: bindLoopback(server),
+        let resolver = try await Resolver(server: "127.0.0.1", port: bindLoopback(server),
                                     logger: Logger(label: "UDPTransportTests"))
         let request = DNSRequest(name: ["example", "test"], questions: [.init(recordType: .a)])
         var client = sockaddr_in()
@@ -103,8 +146,11 @@ struct UDPTransportTests {
         let server = try udpSocket()
         defer { close(server) }
         let port = try bindLoopback(server)
-        let resolvers = try (0..<64).map { _ in
-            try Resolver(server: "127.0.0.1", port: port, logger: Logger(label: "UDPTransportTests"))
+        var resolvers: [Resolver] = []
+        for _ in 0..<64 {
+            let resolver = try await Resolver(server: "127.0.0.1", port: port,
+                                              logger: Logger(label: "UDPTransportTests"))
+            resolvers.append(resolver)
         }
         defer { withExtendedLifetime(resolvers) {} }
         let request = DNSRequest(name: ["example", "test"], questions: [.init(recordType: .a)])
@@ -121,7 +167,7 @@ struct UDPTransportTests {
         let port = try bindLoopback(server)
         var client = sockaddr_in()
         do {
-            let resolver = try Resolver(server: "127.0.0.1", port: port,
+            let resolver = try await Resolver(server: "127.0.0.1", port: port,
                                         logger: Logger(label: "UDPTransportTests"))
             let questions: Set<DNSQuestion> = [DNSQuestion(recordType: .a)]
             // Force EMSGSIZE without depending on routing or an external server.

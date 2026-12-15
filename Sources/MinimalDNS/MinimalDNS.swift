@@ -14,7 +14,7 @@ public actor MinimalDNS {
         var logger = Logger(label: "MinimalDNS")
         logger.logLevel = .notice
         
-        return try MinimalDNS(
+        return try await MinimalDNS(
             servers: ["8.8.8.8"],   // No 1.1.1.1 until TCP fall back, they have a problem spuriously returning TC
             logger: logger
         )
@@ -44,12 +44,12 @@ public actor MinimalDNS {
         case timeout
         case noServers
     }
-    public init(servers: [String] = ["8.8.8.8"], logger: Logger) throws { // No 1.1.1.1 until TCP fallback
+    public init(servers: [String] = ["8.8.8.8"], logger: Logger) async throws { // No 1.1.1.1 until TCP fallback
         self.logger = logger
         self.servers = servers
         guard let serverName = servers.first else { throw Error.noServers }
         
-        self.resolver = try .init(server: serverName, logger: logger)
+        self.resolver = try await Resolver(server: serverName, logger: logger)
     }
 
     public func lookup(name: String, questions: Set<DNSQuestion> = Set([DNSQuestion(recordType: .a)])) async throws -> [DNSResult] {
@@ -212,13 +212,15 @@ public actor Resolver {
         case shutdown
     }
     
-    public init(server: String = "8.8.8.8", logger: Logger) throws {
-        try self.init(server: server, port: 53, logger: logger)
+    public init(server: String = "8.8.8.8", logger: Logger) async throws {
+        try await self.init(server: server, port: 53, logger: logger)
     }
 
-    init(server: String, port: UInt16, logger: Logger) throws {
+    init(server: String, port: UInt16, logger: Logger) async throws {
         self.logger = logger
-        let socket = try Self.openSocket(server: server, port: port)
+        let socket = try await Self.openSocketAsync {
+            try Self.openSocket(server: server, port: port)
+        }
         self.socket = socket
         let reader = DispatchSource.makeReadSource(fileDescriptor: socket.rawValue, queue: io)
         self.reader = reader
@@ -328,6 +330,25 @@ public actor Resolver {
         if let next = pending.values.lazy.map(\.deadline).min() {
             scheduleReaper(at: next)
         }
+    }
+
+    // A slow system lookup must not stall packet I/O or unrelated initializers.
+    private static let setupQueue = DispatchQueue(label: "MinimalDNS.setup", attributes: .concurrent)
+
+    static func openSocketAsync(_ open: @escaping @Sendable () throws -> FileDescriptor) async throws -> FileDescriptor {
+        try Task.checkCancellation()
+        let socket = try await withCheckedThrowingContinuation { continuation in
+            setupQueue.async {
+                continuation.resume(with: Result { try open() })
+            }
+        }
+        // getaddrinfo cannot be interrupted. Until the read source takes ownership,
+        // cancellation leaves us responsible for closing the newly opened socket.
+        if Task.isCancelled {
+            try? socket.close()
+            throw CancellationError()
+        }
+        return socket
     }
 
     private static func openSocket(server: String, port: UInt16) throws -> FileDescriptor {

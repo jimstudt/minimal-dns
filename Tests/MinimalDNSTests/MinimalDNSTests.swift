@@ -13,14 +13,14 @@ private let loggingBootstrap: Void = {
 @Suite("MinimalDNS")
 struct MinimalDNSTests {
     // No "1.1.1.1" until I get TCP fallback, it throws spurious TC.
-    private func makeDNS(servers: [String] = ["8.8.8.8"]) -> MinimalDNS {
+    private func makeDNS(servers: [String] = ["8.8.8.8"]) async throws -> MinimalDNS {
         _ = loggingBootstrap
-        return try! MinimalDNS(servers: servers, logger: Logger(label: "MinimalDNSTests"))
+        return try await MinimalDNS(servers: servers, logger: Logger(label: "MinimalDNSTests"))
     }
 
     @Test("Lookup localhost")
     func lookupLocalhost() async throws {
-        let dns = makeDNS()
+        let dns = try await makeDNS()
 
         do {
             _ = try await dns.lookup(name: "localhost")
@@ -38,7 +38,7 @@ struct MinimalDNSTests {
 
     @Test("Lookup island.studt.net")
     func lookupIslandStudtNet() async throws {
-        let dns = makeDNS()
+        let dns = try await makeDNS()
         let result = try await dns.lookup(name: "island.studt.net")
 
         #expect(!result.isEmpty)
@@ -46,7 +46,7 @@ struct MinimalDNSTests {
 
     @Test("Lookup www.google.com")
     func lookupGoogle() async throws {
-        let dns = makeDNS()
+        let dns = try await makeDNS()
         let result4 = try await dns.lookupIPv4(name: "www.google.com")
 
         #expect(!result4.isEmpty)
@@ -66,7 +66,7 @@ struct MinimalDNSTests {
 
     @Test("Lookup TXT lunarware.com")
     func lookupTXTLunarware() async throws {
-        let dns = makeDNS()
+        let dns = try await makeDNS()
         let results = try await dns.lookupTXT(name: "lunarware.com")
 
         #expect(!results.isEmpty)
@@ -74,7 +74,7 @@ struct MinimalDNSTests {
 
     @Test("Lookup TXT large.lunarware.com")
     func lookupTXTLargeLunarware() async throws {
-        let dns = makeDNS()
+        let dns = try await makeDNS()
         let results = try await dns.lookupTXT(name: "large.lunarware.com")
 
         #expect(results.count == 4)
@@ -82,7 +82,7 @@ struct MinimalDNSTests {
 
     @Test("Lookup same name three times")
     func lookupSameNameThreeTimes() async throws {
-        let dns = makeDNS()
+        let dns = try await makeDNS()
 
         let first = try await dns.lookup(name: "www.google.com")
         let second = try await dns.lookup(name: "www.google.com")
@@ -95,7 +95,7 @@ struct MinimalDNSTests {
 
     @Test("Lookup dbltest.com via Spamhaus NS")
     func lookupSpamhausViaAuthoritativeServers() async throws {
-        let bootstrapDNS = makeDNS()
+        let bootstrapDNS = try await makeDNS()
         let nsResults = try await bootstrapDNS.lookup(
             name: "dbl.spamhaus.org",
             questions: [.init(recordType: .ns)]
@@ -112,7 +112,7 @@ struct MinimalDNSTests {
 
         #expect(!nameServers.isEmpty)
 
-        let authoritativeDNS = makeDNS(servers: nameServers)
+        let authoritativeDNS = try await makeDNS(servers: nameServers)
         let aResults = try await authoritativeDNS.lookup(name: "dbltest.com.dbl.spamhaus.org")
         let addresses = aResults
             .flatMap(\.records)
@@ -128,7 +128,7 @@ struct MinimalDNSTests {
     
     @Test("Lookup icecube via Spamhaus Zen  NS")
     func lookupSpamhausZenViaAuthoritativeServers() async throws {
-        let bootstrapDNS = makeDNS()
+        let bootstrapDNS = try await makeDNS()
         let nsResults = try await bootstrapDNS.lookup(
             name: "zen.spamhaus.org",
             questions: [.init(recordType: .ns)]
@@ -145,7 +145,7 @@ struct MinimalDNSTests {
 
         #expect(!nameServers.isEmpty)
 
-        let authoritativeDNS = makeDNS(servers: nameServers)
+        let authoritativeDNS = try await makeDNS(servers: nameServers)
         do {
             _ = try await authoritativeDNS.lookup(name: "199.224.95.93.zen.spamhaus.org")
             Issue.record("Expected Spamhaus Zen lookup to fail with nameError")
@@ -163,7 +163,7 @@ struct MinimalDNSTests {
     @Test("Test MinimalDNS timeout")
     func timeoutTest() async throws {
 
-        let authoritativeDNS = makeDNS(servers: ["192.168.99.99"])
+        let authoritativeDNS = try await makeDNS(servers: ["192.168.99.99"])
         do {
             _ = try await authoritativeDNS.lookup(name: "timeout.example.org")
             Issue.record("Expected Spamhaus Zen lookup to fail with timeout")

@@ -19,9 +19,9 @@ It basically does what I need and not anything more.
 
 Example:
 ````
-  let dnsServer = try MinimalDNS(servers: [8.8.8.8], logger: myLogger)
-  async let result = try await dnsServer.lookupIPv4( "My.høst.eu")
-  async let result2 = try await dnsServer.lookupIPv4( "your.høst.eu")
+  let dnsServer = try await MinimalDNS(servers: ["8.8.8.8"], logger: myLogger)
+  async let result = try await dnsServer.lookupIPv4(name: "My.høst.eu")
+  async let result2 = try await dnsServer.lookupIPv4(name: "your.høst.eu")
   ...
   print( "Our hosts are \(try await result) and \(try await result2)")
 ````

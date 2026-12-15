@@ -1,3 +1,4 @@
+import Dispatch
 import Foundation
 import AsyncAlgorithms
 import SystemPackage
@@ -49,7 +50,7 @@ public actor MinimalDNS {
         self.servers = servers
         guard let serverName = servers.first else { throw Error.noServers }
         
-        self.resolver = try! .init(server: serverName, logger: logger)
+        self.resolver = try .init(server: serverName, logger: logger)
     }
 
     public func lookup(name: String, questions: Set<DNSQuestion> = Set([DNSQuestion(recordType: .a)])) async throws -> [DNSResult] {
@@ -194,8 +195,6 @@ public actor Resolver {
     let logger : Logger
     let queue = AsyncChannel<QueuedRequest>()
     let serverName : String
-    let socket: FileDescriptor
-    let reader: Task<Void, Never>
     let writer: Task<Void, Never>
     let pending : PendingRequests
     
@@ -203,6 +202,7 @@ public actor Resolver {
         case unableToFindServer(String)
         case socketOpenFailed(Errno)
         case socketConnectFailed(Errno)
+        case socketConfigurationFailed(Errno)
     }
     
     public enum Response : Sendable {
@@ -297,24 +297,27 @@ public actor Resolver {
     }
     
     public init( server: String = "8.8.8.8", logger: Logger) throws {
+        try self.init(server: server, port: 53, logger: logger)
+    }
+
+    init(server: String, port: UInt16, logger: Logger) throws {
         self.logger = logger
         self.serverName = server
         let pending = PendingRequests()
         self.pending = pending
-        self.socket = try Self.openSocket(server: server)
-        self.reader = Self.makeReader(socket: socket, pending: pending, logger: logger)
+        let socket = try Self.openSocket(server: server, port: port)
         self.writer = Self.makeWriter(socket: socket, pending: pending, queue: queue, logger: logger)
     }
 
     deinit {
         queue.finish()
-        reader.cancel()
         writer.cancel()
-        try? socket.close()
     }
     
     public func resolve( _ request: DNSRequest, timeout: Float = 0.750) async -> Response {
-        await withCheckedContinuation { continuation in
+        // Keep the channel open until the writer has handed off this continuation.
+        defer { withExtendedLifetime(self) {} }
+        return await withCheckedContinuation { continuation in
             Task {
                 let timeoutAt = Date().addingTimeInterval(TimeInterval(timeout))
                 await queue.send((request: request, timeoutAt: timeoutAt, continuation: continuation))
@@ -322,7 +325,7 @@ public actor Resolver {
         }
     }
 
-    private static func openSocket(server: String) throws -> FileDescriptor {
+    private static func openSocket(server: String, port: UInt16) throws -> FileDescriptor {
         var hints = addrinfo()
         hints.ai_family = AF_UNSPEC
 
@@ -336,7 +339,7 @@ public actor Resolver {
 
         var infoPointer: UnsafeMutablePointer<addrinfo>?
         let lookupStatus = server.withCString { serverName in
-            "53".withCString { port in
+            String(port).withCString { port in
                 getaddrinfo(serverName, port, &hints, &infoPointer)
             }
         }
@@ -366,6 +369,12 @@ public actor Resolver {
 
             let fileDescriptor = FileDescriptor(rawValue: rawSocket)
             if connect(fileDescriptor.rawValue, info.ai_addr, info.ai_addrlen) == 0 {
+                let flags = fcntl(rawSocket, F_GETFL)
+                guard flags >= 0, fcntl(rawSocket, F_SETFL, flags | O_NONBLOCK) == 0 else {
+                    let error = Errno(rawValue: errno)
+                    try? fileDescriptor.close()
+                    throw Error.socketConfigurationFailed(error)
+                }
                 return fileDescriptor
             }
 
@@ -390,39 +399,49 @@ public actor Resolver {
 #endif
     }
 
-    private static func makeReader(socket: FileDescriptor, pending: PendingRequests, logger: Logger) -> Task<Void, Never> {
-        Task.detached {
-            var buffer = [UInt8](repeating: 0, count: 4096)
+    private static func readAvailable(socket: FileDescriptor, pending: PendingRequests, logger: Logger) {
+        var buffer = [UInt8](repeating: 0, count: 4096)
 
-            while !Task.isCancelled {
-                let count = buffer.withUnsafeMutableBytes { bytes in
-                    recv(socket.rawValue, bytes.baseAddress, bytes.count, 0)
-                }
+        // Bound each turn so a continuous stream of replies cannot starve writes or shutdown.
+        for _ in 0..<64 {
+            let count = buffer.withUnsafeMutableBytes { bytes in
+                recv(socket.rawValue, bytes.baseAddress, bytes.count, 0)
+            }
+            if count < 0 {
+                let error = errno
+                if error == EINTR { continue }
+                if error == EAGAIN || error == EWOULDBLOCK { return }
+                // A connected UDP socket can report an error for a previous datagram.
+                logger.error("resolver socket read failed: \(Self.errorDescription(errno: error))")
+                return
+            }
 
-                guard count >= 0 else {
-                    let err = errno
-                    if err == EINTR { continue }
-                    if !Task.isCancelled {
-                        logger.error("resolver socket read failed: \(Self.errorDescription(errno: err))")
-                    }
-                    return
-                }
-                
-                guard count > 0 else {
-                    logger.debug("resolver socket closed")
-                    return
-                }
-
-                let packet = Array(buffer.prefix(count))
-                let response = DNSResponse(packet: packet)
+            // Empty UDP datagrams are not EOF. A DNS header needs at least 12 bytes.
+            guard count >= 12 else { continue }
+            let packet = Array(buffer.prefix(count))
+            let response = DNSResponse(packet: packet)
 #if PACKET_LOGGING
-                logger.debug("resolver received \(count) bytes")
-                logger.debug("resolver packet \(Self.hexDump(packet))")
-                logger.debug("resolver response \(response)")
+            logger.debug("resolver received \(count) bytes")
+            logger.debug("resolver packet \(Self.hexDump(packet))")
+            logger.debug("resolver response \(response)")
 #endif
-                Task.detached {
-                    await pending.complete(response: response)
+            Task {
+                await pending.complete(response: response)
+            }
+        }
+    }
+
+    private static func sendPacket(_ packet: [UInt8], socket: FileDescriptor, on io: DispatchQueue) async -> Errno? {
+        await withCheckedContinuation { continuation in
+            io.async {
+                let error: Errno? = packet.withUnsafeBytes { bytes in
+                    while send(socket.rawValue, bytes.baseAddress, bytes.count, 0) < 0 {
+                        let error = errno
+                        if error != EINTR { return Errno(rawValue: error) }
+                    }
+                    return nil
                 }
+                continuation.resume(returning: error)
             }
         }
     }
@@ -434,6 +453,17 @@ public actor Resolver {
         logger: Logger
     ) -> Task<Void, Never> {
         Task.detached {
+            // The writer owns the source and awaits each send. Cancellation cannot
+            // close the descriptor until both the last send and read handler finish.
+            let io = DispatchQueue(label: "MinimalDNS.UDP")
+            let reader = DispatchSource.makeReadSource(fileDescriptor: socket.rawValue, queue: io)
+            reader.setEventHandler {
+                readAvailable(socket: socket, pending: pending, logger: logger)
+            }
+            reader.setCancelHandler { try? socket.close() }
+            reader.activate()
+            defer { reader.cancel() }
+
             var nextTransactionID: UInt16 = 0
 
             for await queuedRequest in queue {
@@ -461,19 +491,8 @@ public actor Resolver {
                 logger.debug("resolver request packet \(Self.hexDump(packet))")
 #endif
                 
-                let sentCount = packet.withUnsafeBytes { bytes in
-                    while !Task.isCancelled { // Keep retrying as long as we are getting EINTR errors
-                        let s = send(socket.rawValue, bytes.baseAddress, bytes.count, 0)
-                        if s >= 0 { return s }
-                        if errno != EINTR { return -1 }
-                    }
-                    return 0
-                }
-
-                guard sentCount >= 0 else {
-                    if !Task.isCancelled {
-                        logger.error("resolver socket write failed: \(Self.errorDescription(errno: errno))")
-                    }
+                if let error = await sendPacket(packet, socket: socket, on: io) {
+                    logger.error("resolver socket write failed: \(error)")
                     await pending.complete(
                         response: DNSResponse(
                             transactionID: transactionID,
@@ -482,16 +501,11 @@ public actor Resolver {
                             code: .serverFailure
                         )
                     )
-                    return
-                }
-                
-                if sentCount >= 0 {
-#if PACKET_LOGGING
-                    logger.debug("resolver sent \(sentCount) bytes")
-#endif
                     continue
                 }
-
+#if PACKET_LOGGING
+                logger.debug("resolver sent \(packet.count) bytes")
+#endif
             }
         }
     }

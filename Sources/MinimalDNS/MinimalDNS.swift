@@ -1,6 +1,7 @@
 import Dispatch
 import Foundation
 import SystemPackage
+import Synchronization
 import Logging
 
 #if canImport(Darwin)
@@ -45,20 +46,24 @@ public actor MinimalDNS {
         case noServers
     }
     public init(servers: [String] = ["8.8.8.8"], logger: Logger) async throws { // No 1.1.1.1 until TCP fallback
+        try await self.init(servers: servers, port: 53, logger: logger)
+    }
+
+    init(servers: [String], port: UInt16, logger: Logger) async throws {
         self.logger = logger
         self.servers = servers
         guard let serverName = servers.first else { throw Error.noServers }
         
-        self.resolver = try await Resolver(server: serverName, logger: logger)
+        self.resolver = try await Resolver(server: serverName, port: port, logger: logger)
     }
 
     public func lookup(name: String, questions: Set<DNSQuestion> = Set([DNSQuestion(recordType: .a)])) async throws -> [DNSResult] {
+        try Task.checkCancellation()
         guard !name.isEmpty else {
             throw Error.emptyName
         }
 
         let request = DNSRequest(name: try toIdnaLabels(unicode: name), questions: questions)
-        _ = request
 
         if let (servedFromCache, expires) = cachedResults[request] {
             if expires > Date() {
@@ -71,7 +76,9 @@ public actor MinimalDNS {
         
         let timeouts : [Float] = [ 0.750, 1.5]
         for timeout in timeouts {
-            switch await resolver.resolve(request, timeout: timeout) {
+            let result = try await resolver.resolve(request, timeout: timeout)
+            try Task.checkCancellation()
+            switch result {
             case .result(let response):
                 if response.flags.contains(.truncated) {
                     logger.warning("MinimalDNS got truncated response for \(request)")
@@ -185,9 +192,16 @@ public actor MinimalDNS {
 
 
 public actor Resolver {
+    // The actor owns completion. The I/O queue only needs to know whether to skip a send.
+    private final class RequestToken: Sendable {
+        let cancelled = Atomic<Bool>(false)
+    }
+
     private struct PendingRequest {
+        let request: DNSRequest
+        let token: RequestToken
         let deadline: ContinuousClock.Instant
-        let continuation: CheckedContinuation<Response, Never>
+        let continuation: CheckedContinuation<Response, any Swift.Error>
     }
 
     private let logger: Logger
@@ -224,8 +238,8 @@ public actor Resolver {
         self.socket = socket
         let reader = DispatchSource.makeReadSource(fileDescriptor: socket.rawValue, queue: io)
         self.reader = reader
-        let receive: @Sendable (DNSResponse) -> Void = { [weak self] response in
-            Task { await self?.complete(response) }
+        let receive: @Sendable (DNSReply) -> Void = { [weak self] reply in
+            Task { await self?.receive(reply) }
         }
         reader.setEventHandler {
             Self.readAvailable(socket: socket, logger: logger, receive: receive)
@@ -238,8 +252,8 @@ public actor Resolver {
         // The cancellation handler runs on the serial I/O queue after queued sends.
         reader.cancel()
         reaper?.cancel()
-        for request in pending.values {
-            request.continuation.resume(returning: .shutdown)
+        for id in pending.keys {
+            finish(id, with: .success(.shutdown))
         }
     }
 
@@ -257,7 +271,9 @@ public actor Resolver {
         }
     }
 
-    public func resolve(_ request: DNSRequest, timeout: Float = 0.750) async -> Response {
+    /// Throws CancellationError if cancelled while waiting for the server.
+    public func resolve(_ request: DNSRequest, timeout: Float = 0.750) async throws -> Response {
+        try Task.checkCancellation()
         guard timeout.isFinite, timeout > 0 else { return .timeout }
         guard let id = transactionIDs.allocate(isPending: { pending[$0] != nil }) else {
             return .timeout
@@ -276,28 +292,42 @@ public actor Resolver {
 #endif
         // Both the reader and the timer refer back to the resolver weakly.
         defer { withExtendedLifetime(self) {} }
-        return await withCheckedContinuation { continuation in
-            pending[id] = PendingRequest(deadline: deadline, continuation: continuation)
-            scheduleReaper(at: deadline)
-            io.async { [weak self, socket, logger] in
-                guard ContinuousClock.now < deadline else { return }
-                if let error = Self.sendPacket(packet, socket: socket) {
-                    logger.error("resolver socket write failed: \(error)")
-                    Task { await self?.sendFailed(id: id, deadline: deadline) }
+        let token = RequestToken()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                guard !Task.isCancelled else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                pending[id] = PendingRequest(request: request, token: token, deadline: deadline,
+                                             continuation: continuation)
+                scheduleReaper(at: deadline)
+                io.async { [weak self, socket, logger] in
+                    guard !token.cancelled.load(ordering: .relaxed), ContinuousClock.now < deadline else { return }
+                    if let error = Self.sendPacket(packet, socket: socket) {
+                        logger.error("resolver socket write failed: \(error)")
+                        let failure = DNSResponse(transactionID: id, rawFlags: 0, flags: [], code: .serverFailure)
+                        Task { await self?.finish(id, token: token, with: .success(.result(failure))) }
+                    }
                 }
             }
+        } onCancel: { [weak self] in
+            token.cancelled.store(true, ordering: .relaxed)
+            Task { await self?.finish(id, token: token, with: .failure(CancellationError())) }
         }
     }
 
-    private func sendFailed(id: UInt16, deadline: ContinuousClock.Instant) {
-        // A delayed failure must not finish a newer request using the same ID.
-        guard pending[id]?.deadline == deadline else { return }
-        complete(DNSResponse(transactionID: id, rawFlags: 0, flags: [], code: .serverFailure))
+    private func receive(_ reply: DNSReply) {
+        let id = reply.response.transactionID
+        guard let entry = pending[id], reply.matches(entry.request) else { return }
+        finish(id, with: .success(.result(reply.response)))
     }
 
-    private func complete(_ response: DNSResponse) {
-        guard let request = pending.removeValue(forKey: response.transactionID) else { return }
-        request.continuation.resume(returning: .result(response))
+    private func finish(_ id: UInt16, token: RequestToken? = nil, with result: Result<Response, any Swift.Error>) {
+        // A cancellation or send failure can arrive after the wire ID has been reused.
+        if let token, pending[id]?.token !== token { return }
+        guard let request = pending.removeValue(forKey: id) else { return }
+        request.continuation.resume(with: result)
         // An early wakeup is cheaper than rescanning pending on every reply.
         if pending.isEmpty {
             reaper?.cancel()
@@ -325,7 +355,7 @@ public actor Resolver {
         let now = ContinuousClock.now
         let expired = pending.compactMap { id, request in request.deadline <= now ? id : nil }
         for id in expired {
-            pending.removeValue(forKey: id)?.continuation.resume(returning: .timeout)
+            finish(id, with: .success(.timeout))
         }
         if let next = pending.values.lazy.map(\.deadline).min() {
             scheduleReaper(at: next)
@@ -425,7 +455,7 @@ public actor Resolver {
 #endif
     }
 
-    private static func readAvailable(socket: FileDescriptor, logger: Logger, receive: (DNSResponse) -> Void) {
+    private static func readAvailable(socket: FileDescriptor, logger: Logger, receive: (DNSReply) -> Void) {
         var buffer = [UInt8](repeating: 0, count: 4096)
 
         // Bound each turn so a continuous stream of replies cannot starve writes or shutdown.
@@ -445,13 +475,13 @@ public actor Resolver {
             // Empty UDP datagrams are not EOF. A DNS header needs at least 12 bytes.
             guard count >= 12 else { continue }
             let packet = Array(buffer.prefix(count))
-            let response = DNSResponse(packet: packet)
+            guard let reply = DNSReply(packet: packet) else { continue }
 #if PACKET_LOGGING
             logger.debug("resolver received \(count) bytes")
             logger.debug("resolver packet \(Self.hexDump(packet))")
-            logger.debug("resolver response \(response)")
+            logger.debug("resolver response \(reply.response)")
 #endif
-            receive(response)
+            receive(reply)
         }
     }
 

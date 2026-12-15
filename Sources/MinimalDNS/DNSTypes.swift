@@ -335,13 +335,14 @@ public struct DNSResponse: Sendable, Equatable, Hashable, CustomStringConvertibl
         self.additionalRecords = additionalRecords
     }
 
-    public init(packet: [UInt8]) {
+    /// Returns nil for malformed packets. A server FORMERR remains a valid response.
+    public init?(packet: [UInt8]) {
         var parser = DNSPacketParser(packet)
-        guard let parsed = parser.parse() else {
-            self.init(transactionID: 0, rawFlags: 0, flags: [], code: .formatError)
-            return
-        }
+        guard let parsed = parser.parse() else { return nil }
+        self.init(parsed: parsed)
+    }
 
+    fileprivate init(parsed: DNSPacketParser.ParsedResponse) {
         let code: DNSResponseCode
         switch parsed.responseCode {
         case 0:
@@ -381,6 +382,40 @@ public struct DNSResponse: Sendable, Equatable, Hashable, CustomStringConvertibl
     }
 }
 
+// Preserve the echoed questions even for error responses, whose code carries no results.
+struct DNSReply: Sendable {
+    let response: DNSResponse
+    private let questions: [DNSPacketParser.ParsedQuestion]
+
+    init?(packet: [UInt8]) {
+        var parser = DNSPacketParser(packet)
+        guard let parsed = parser.parse(), parsed.flags.contains(.response),
+              parsed.rawFlags & 0x7800 == 0 else { return nil } // Standard query opcode
+        response = DNSResponse(parsed: parsed)
+        questions = parsed.questions
+    }
+
+    func matches(_ request: DNSRequest) -> Bool {
+        guard questions.count == request.questions.count else { return false }
+        var remaining = request.questions
+        for echoed in questions {
+            guard dnsNamesEqual(echoed.name, request.name),
+                  remaining.remove(echoed.question) != nil else { return false }
+        }
+        return true
+    }
+}
+
+// DNS folds only ASCII letters. Keep label boundaries and all other octets intact.
+private func dnsNamesEqual(_ lhs: [String], _ rhs: [String]) -> Bool {
+    func folded(_ byte: UInt8) -> UInt8 {
+        (65...90).contains(byte) ? byte + 32 : byte
+    }
+    return lhs.elementsEqual(rhs) { a, b in
+        a.utf8.elementsEqual(b.utf8) { folded($0) == folded($1) }
+    }
+}
+
 public struct DNSResult: Sendable, Equatable, Hashable, CustomStringConvertible {
     public let name: [String]
     public let question: DNSQuestion
@@ -400,7 +435,7 @@ public struct DNSResult: Sendable, Equatable, Hashable, CustomStringConvertible 
         self.name = name
         self.question = question
         self.records = allRecords.compactMap { record in
-            guard record.name == name else {
+            guard dnsNamesEqual(record.name, name) else {
                 return nil
             }
             if record.matches(question: question) || record.isAliasLike {
@@ -572,6 +607,7 @@ private struct DNSPacketParser {
             }
         }
 
+        guard offset == packet.count else { return nil }
         return ParsedResponse(
             transactionID: transactionID,
             rawFlags: flags,
@@ -615,9 +651,11 @@ private struct DNSPacketParser {
         switch type {
         case .a:
             guard rdLength == 4 else { return nil }
+            offset += 4
             recordValue = .a(.ipv4(packet[rdataStart..<rdataStart + 4].map(String.init).joined(separator: ".")))
         case .aaaa:
             guard rdLength == 16 else { return nil }
+            offset += 16
             let groups = stride(from: rdataStart, to: rdataStart + 16, by: 2).map { idx in
                 String(format: "%x", Int(packet[idx]) << 8 | Int(packet[idx + 1]))
             }
@@ -632,7 +670,8 @@ private struct DNSPacketParser {
             }
             recordValue = .mx(preference: preference, exchange: exchange.joined(separator: "."))
         case .txt:
-            recordValue = .txt(readTXTStrings(length: Int(rdLength)))
+            guard let strings = readTXTStrings(length: Int(rdLength)) else { return nil }
+            recordValue = .txt(strings)
         case .srv:
             guard let priority = readUInt16(),
                   let weight = readUInt16(),
@@ -671,20 +710,21 @@ private struct DNSPacketParser {
             recordValue = .ns(host.joined(separator: "."))
         }
 
+        guard offset == rdataStart + Int(rdLength) else { return nil }
         guard let recordValue else {
             return .some(nil)
         }
         return .some(DNSRecord(name: name, question: question, ttl: ttl, value: recordValue))
     }
 
-    mutating func readTXTStrings(length: Int) -> [String] {
+    mutating func readTXTStrings(length: Int) -> [String]? {
         let end = offset + length
         var strings: [String] = []
 
         while offset < end {
             let count = Int(packet[offset])
             offset += 1
-            guard offset + count <= end else { break }
+            guard offset + count <= end else { return nil }
             let bytes = packet[offset..<offset + count]
             strings.append(String(decoding: bytes, as: UTF8.self))
             offset += count
@@ -713,6 +753,7 @@ private struct DNSPacketParser {
                 guard offset < packet.count else { return nil }
                 let pointer = (Int(length & 0x3f) << 8) | Int(packet[offset])
                 offset += 1
+                guard pointer < offset - 2 else { return nil }
                 var pointedOffset = pointer
                 guard let pointedLabels = readName(at: &pointedOffset, depth: depth + 1) else {
                     return nil
@@ -722,7 +763,7 @@ private struct DNSPacketParser {
             }
 
             let count = Int(length)
-            guard offset + count <= packet.count else { return nil }
+            guard count <= 63, offset + count <= packet.count else { return nil }
             let bytes = packet[offset..<offset + count]
             labels.append(String(decoding: bytes, as: UTF8.self))
             offset += count

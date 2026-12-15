@@ -102,6 +102,108 @@ struct UDPTransportTests {
         }
     }
 
+    private func sendReply(_ packet: [UInt8], from server: Int32, to client: sockaddr_in) throws {
+        var address = client
+        let sent = withAddress(&address) { sendto(server, packet, packet.count, 0, $0, $1) }
+        try #require(sent == packet.count)
+    }
+
+    @Test
+    func invalidRepliesLeaveFirstRequestPending() async throws {
+        let server = try udpSocket()
+        defer { close(server) }
+        let resolver = try await Resolver(server: "127.0.0.1", port: bindLoopback(server),
+                                          logger: Logger(label: "UDPTransportTests"))
+        let request = DNSRequest(name: ["example", "test"], questions: [.init(recordType: .a)])
+        var client = sockaddr_in()
+        async let result = resolver.resolve(request, timeout: 2)
+        var query = try await receiveQuery(server, from: &client)
+
+        // A truncated question previously produced a synthetic FORMERR for ID zero.
+        let malformed: [UInt8] = [0x12, 0x34, 0x80, 0, 0, 1, 0, 0, 0, 0, 0, 0]
+        #expect(DNSResponse(packet: malformed) == nil)
+        try sendReply(malformed, from: server, to: client)
+        try sendReply(query, from: server, to: client) // QR clear
+        query[2] |= 0x80
+        var wrongName = query
+        wrongName[13] = 120 // xxample.test
+        try sendReply(wrongName, from: server, to: client)
+        var wrongType = makeUDPRequestPacketContents(transactionId: 0, flags: [.response],
+                                                      name: request.name, questions: [.init(recordType: .aaaa)])
+        wrongType[3] = 3 // NXDOMAIN must match the question too.
+        try sendReply(wrongType, from: server, to: client)
+
+        // A valid mixed-case reply with a genuine FORMERR must still be delivered.
+        query[13] = 69 // Example.test
+        query[3] = 1
+        try sendReply(query, from: server, to: client)
+        guard case .result(let reply) = try await result,
+              reply.flags.contains(.response), case .formatError = reply.code else {
+            Issue.record("Expected only the matching server error to complete the request")
+            return
+        }
+    }
+
+    @Test
+    func echoedQuestionsMustMatchExactlyOnce() throws {
+        let a = DNSQuestion(recordType: .a)
+        let aaaa = DNSQuestion(recordType: .aaaa)
+        let request = DNSRequest(name: ["example"], questions: [a, aaaa])
+        func matches(_ questions: [DNSQuestion]) throws -> Bool {
+            let packet = makeUDPRequestPacketContents(transactionId: 1, flags: [.response],
+                                                       name: request.name, questions: questions)
+            return try #require(DNSReply(packet: packet)).matches(request)
+        }
+        #expect(try matches([aaaa, a]))
+        #expect(try !matches([a, a]))
+        #expect(try !matches([a]))
+        #expect(try !matches([]))
+    }
+
+    @Test
+    func cancellationIsIndependentAndSkipsRetries() async throws {
+        let server = try udpSocket()
+        defer { close(server) }
+        let dns = try await MinimalDNS(servers: ["127.0.0.1"], port: bindLoopback(server),
+                                       logger: Logger(label: "UDPTransportTests"))
+        var client = sockaddr_in()
+        let first = Task { try await dns.lookup(name: "example.test") }
+        var late = try await receiveQuery(server, from: &client)
+        async let other = dns.lookup(name: "example.test")
+        var reply = try await receiveQuery(server, from: &client)
+        let start = ContinuousClock.now
+        first.cancel()
+        await #expect(throws: CancellationError.self) { try await first.value }
+        #expect(start.duration(to: .now) < .milliseconds(700))
+
+        late[2] |= 0x80
+        late[3] = 3
+        try sendReply(late, from: server, to: client)
+        reply[2] |= 0x80
+        try sendReply(reply, from: server, to: client)
+        let results = try await other
+        #expect(results.count == 1)
+        var byte: UInt8 = 0
+        let count = recv(server, &byte, 1, Int32(MSG_DONTWAIT))
+        #expect(count == -1 && (errno == EAGAIN || errno == EWOULDBLOCK))
+    }
+
+    @Test
+    func alreadyCancelledRequestDoesNotSend() async throws {
+        let server = try udpSocket()
+        defer { close(server) }
+        let resolver = try await Resolver(server: "127.0.0.1", port: bindLoopback(server),
+                                          logger: Logger(label: "UDPTransportTests"))
+        let task = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await resolver.resolve(DNSRequest(name: ["test"], questions: [.init(recordType: .a)]))
+        }
+        await #expect(throws: CancellationError.self) { try await task.value }
+        var byte: UInt8 = 0
+        let count = recv(server, &byte, 1, Int32(MSG_DONTWAIT))
+        #expect(count == -1 && (errno == EAGAIN || errno == EWOULDBLOCK))
+    }
+
     @Test
     func transactionIDWraparound() {
         var ids = Resolver.TransactionIDs(next: .max)
@@ -133,9 +235,9 @@ struct UDPTransportTests {
             let sent = withAddress(&client) { sendto(server, packet, packet.count, 0, $0, $1) }
             try #require(sent == packet.count)
         }
-        guard case .result(let a) = await first, case .nameError = a.code,
-              case .result(let b) = await last, case .success = b.code,
-              case .timeout = await dropped else {
+        guard case .result(let a) = try await first, case .nameError = a.code,
+              case .result(let b) = try await last, case .success = b.code,
+              case .timeout = try await dropped else {
             Issue.record("Concurrent requests received the wrong replies or timeout")
             return
         }
@@ -154,7 +256,7 @@ struct UDPTransportTests {
         }
         defer { withExtendedLifetime(resolvers) {} }
         let request = DNSRequest(name: ["example", "test"], questions: [.init(recordType: .a)])
-        guard case .timeout = await resolvers[0].resolve(request, timeout: 0.05) else {
+        guard case .timeout = try await resolvers[0].resolve(request, timeout: 0.05) else {
             Issue.record("Expected a timeout with a silent loopback server")
             return
         }
@@ -173,7 +275,7 @@ struct UDPTransportTests {
             // Force EMSGSIZE without depending on routing or an external server.
             let labels = Array(repeating: String(repeating: "x", count: 63), count: 1024)
             let oversized = DNSRequest(name: labels, questions: questions)
-            guard case .result(let failure) = await resolver.resolve(oversized),
+            guard case .result(let failure) = try await resolver.resolve(oversized),
                   case .serverFailure = failure.code else {
                 Issue.record("Expected a send failure")
                 return
@@ -190,7 +292,7 @@ struct UDPTransportTests {
             let count = packet.count
             let sent = withAddress(&client) { sendto(server, &packet, count, 0, $0, $1) }
             try #require(sent == count)
-            guard case .result(let reply) = await response, case .success = reply.code else {
+            guard case .result(let reply) = try await response, case .success = reply.code else {
                 Issue.record("Expected a reply after the failed send")
                 return
             }

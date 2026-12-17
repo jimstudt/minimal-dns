@@ -165,7 +165,8 @@ func makeUDPRequestPacketContents(
     transactionId: UInt16,
     flags: DNSFlags,
     name: [String],
-    questions: [DNSQuestion]
+    questions: [DNSQuestion],
+    udpSize: UInt16 = 1232
 ) -> [UInt8] {
     var packet: [UInt8] = []
     packet.reserveCapacity(12 + (questions.count * 32) + 11)
@@ -184,10 +185,10 @@ func makeUDPRequestPacketContents(
         packet.append(contentsOf: bytes(of: question.dnsClass.binaryValue))
     }
 
-    // EDNS(0) OPT pseudo-record advertising a 1232-byte UDP payload size.
+    // EDNS(0) OPT pseudo-record advertising the UDP payload size.
     packet.append(0)
     packet.append(contentsOf: bytes(of: UInt16(41)))
-    packet.append(contentsOf: bytes(of: UInt16(1232)))
+    packet.append(contentsOf: bytes(of: udpSize))
     packet.append(contentsOf: bytes(of: UInt32(0)))
     packet.append(contentsOf: bytes(of: UInt16(0)))
 
@@ -389,7 +390,7 @@ struct DNSReply: Sendable {
 
     init?(packet: [UInt8]) {
         var parser = DNSPacketParser(packet)
-        guard let parsed = parser.parse(), parsed.flags.contains(.response),
+        guard let parsed = parser.parse(skipTruncatedRecords: true), parsed.flags.contains(.response),
               parsed.rawFlags & 0x7800 == 0 else { return nil } // Standard query opcode
         response = DNSResponse(parsed: parsed)
         questions = parsed.questions
@@ -556,7 +557,7 @@ private struct DNSPacketParser {
         self.packet = packet
     }
 
-    mutating func parse() -> ParsedResponse? {
+    mutating func parse(skipTruncatedRecords: Bool = false) -> ParsedResponse? {
         guard let transactionID = readUInt16() else { return nil }
         guard let flags = readUInt16(),
               let questionCount = readUInt16(),
@@ -575,6 +576,17 @@ private struct DNSPacketParser {
                 return nil
             }
             questions.append(.init(name: name, question: question))
+        }
+
+        // TC can cut off a record. Still require the complete echoed questions
+        // for matching, but never consume or cache partial answer data.
+        if skipTruncatedRecords && DNSFlags(rawValue: flags).contains(.truncated) {
+            return ParsedResponse(transactionID: transactionID, rawFlags: flags,
+                                  flags: DNSFlags(rawValue: flags), responseCode: UInt8(flags & 0xf),
+                                  questionCount: questionCount, answerCount: answerCount,
+                                  authorityCount: authorityCount, additionalCount: additionalCount,
+                                  questions: questions, answerRecords: [], authorityRecords: [],
+                                  additionalRecords: [])
         }
 
         var answerRecords: [DNSRecord] = []

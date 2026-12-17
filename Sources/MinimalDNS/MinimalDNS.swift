@@ -16,7 +16,7 @@ public actor MinimalDNS {
         logger.logLevel = .notice
         
         return try await MinimalDNS(
-            servers: ["8.8.8.8"],   // No 1.1.1.1 until TCP fall back, they have a problem spuriously returning TC
+            servers: ["1.1.1.1"],
             logger: logger
         )
     }
@@ -32,7 +32,7 @@ public actor MinimalDNS {
     let servers : [String]
     var cachedResults : [DNSRequest:([DNSResult],Date)] = [:]
     
-    public enum Error : Swift.Error {
+    public enum Error : Swift.Error, Equatable {
         case emptyName
         case formatError
         case serverFailure
@@ -45,7 +45,7 @@ public actor MinimalDNS {
         case timeout
         case noServers
     }
-    public init(servers: [String] = ["8.8.8.8"], logger: Logger) async throws { // No 1.1.1.1 until TCP fallback
+    public init(servers: [String] = ["1.1.1.1"], logger: Logger) async throws {
         try await self.init(servers: servers, port: 53, logger: logger)
     }
 
@@ -74,60 +74,45 @@ public actor MinimalDNS {
             }
         }
         
-        let timeouts : [Float] = [ 0.750, 1.5]
-        for timeout in timeouts {
-            let result = try await resolver.resolve(request, timeout: timeout)
-            try Task.checkCancellation()
-            switch result {
-            case .result(let response):
-                if response.flags.contains(.truncated) {
-                    logger.warning("MinimalDNS got truncated response for \(request)")
-                    throw Error.truncated
-                }
-                switch response.code {
-                case .success(let records):
-                    if records.allSatisfy(\.records.isEmpty) {
-                        let authority = response.authorityRecords.map(\.description).joined(separator: "; ")
-                        let additional = response.additionalRecords.map(\.description).joined(separator: "; ")
-                        logger.warning(
-                            """
-                            MinimalDNS got NOERROR with no matching answers for \(request) \
-                            authority=[\(authority)] additional=[\(additional)]
-                            """
-                        )
-                    }
-                    let minimumTTL = records.map(\.ttl).min() ?? 0
-                    
-                    if minimumTTL > 0 {
-                        let expires = Date().addingTimeInterval(TimeInterval(minimumTTL))
-                        cachedResults[request] = (records, expires)
-                        logger.info("MinimalDNS caching \(name) for \(Int(minimumTTL))s")
-                   } else {
-                        logger.info("MinimalDNS not caching \(name) as TTL is 0")
-                    }
-                    return records
-                case .formatError:
-                    throw Error.formatError
-                case .serverFailure:
-                    throw Error.serverFailure
-                case .nameError:
-                    throw Error.nameError
-                case .notImplemented:
-                    throw Error.notImplemented
-                case .refused:
-                    throw Error.refused
-                case .unknown(let code):
-                    throw Error.unknownResponseCode(code)
-                }
-            case .timeout:
-                continue
-            case .shutdown:
-                throw Error.shutdown
+        let response = try await resolver.query(request)
+        try Task.checkCancellation()
+        switch response.code {
+        case .success(let records):
+            if records.allSatisfy(\.records.isEmpty) {
+                let authority = response.authorityRecords.map(\.description).joined(separator: "; ")
+                let additional = response.additionalRecords.map(\.description).joined(separator: "; ")
+                logger.warning(
+                    """
+                    MinimalDNS got NOERROR with no matching answers for \(request) \
+                    authority=[\(authority)] additional=[\(additional)]
+                    """
+                )
             }
+            let minimumTTL = records.map(\.ttl).min() ?? 0
+
+            if minimumTTL > 0 {
+                let expires = Date().addingTimeInterval(TimeInterval(minimumTTL))
+                cachedResults[request] = (records, expires)
+                logger.info("MinimalDNS caching \(name) for \(Int(minimumTTL))s")
+            } else {
+                logger.info("MinimalDNS not caching \(name) as TTL is 0")
+            }
+            return records
+        case .formatError:
+            throw Error.formatError
+        case .serverFailure:
+            throw Error.serverFailure
+        case .nameError:
+            throw Error.nameError
+        case .notImplemented:
+            throw Error.notImplemented
+        case .refused:
+            throw Error.refused
+        case .unknown(let code):
+            throw Error.unknownResponseCode(code)
         }
-        throw Error.timeout
     }
-    
+
     public func lookupIPv4( name: String ) async throws -> [IPAddress] {
         let results = try await lookup(name: name, questions: Set([DNSQuestion(recordType: .a)]))
         return results
@@ -226,7 +211,7 @@ public actor Resolver {
         case shutdown
     }
     
-    public init(server: String = "8.8.8.8", logger: Logger) async throws {
+    public init(server: String = "1.1.1.1", logger: Logger) async throws {
         try await self.init(server: server, port: 53, logger: logger)
     }
 
@@ -271,8 +256,38 @@ public actor Resolver {
         }
     }
 
+    private var activeTCP = 0
+
+    func query(_ request: DNSRequest) async throws -> DNSResponse {
+        let attempts: [(size: UInt16, timeout: Float)] = [(4096, 0.750), (1232, 1.5)]
+        for attempt in attempts {
+            switch try await resolveUDP(request, timeout: attempt.timeout, size: attempt.size) {
+            case .result(let response):
+                if !response.flags.contains(.truncated) { return response }
+                logger.debug("Truncated UDP reply for \(request), retrying over TCP")
+            case .timeout:
+                continue
+            case .shutdown:
+                throw MinimalDNS.Error.shutdown
+            }
+            break
+        }
+
+        // Bound descriptor use even if a burst of queries all need fallback.
+        try Task.checkCancellation()
+        guard activeTCP < 16 else { throw MinimalDNS.Error.serverFailure }
+        activeTCP += 1
+        defer { activeTCP -= 1 }
+        let exchange = try TCPExchange(udp: socket.rawValue)
+        return try await exchange.query(request)
+    }
+
     /// Throws CancellationError if cancelled while waiting for the server.
     public func resolve(_ request: DNSRequest, timeout: Float = 0.750) async throws -> Response {
+        try await resolveUDP(request, timeout: timeout, size: 1232)
+    }
+
+    private func resolveUDP(_ request: DNSRequest, timeout: Float, size: UInt16) async throws -> Response {
         try Task.checkCancellation()
         guard timeout.isFinite, timeout > 0 else { return .timeout }
         guard let id = transactionIDs.allocate(isPending: { pending[$0] != nil }) else {
@@ -284,7 +299,8 @@ public actor Resolver {
             transactionId: id,
             flags: [.recursionDesired],
             name: request.name,
-            questions: request.questions.sorted()
+            questions: request.questions.sorted(),
+            udpSize: size
         )
         logger.debug("resolver sending DNS query: \(request)")
 #if PACKET_LOGGING

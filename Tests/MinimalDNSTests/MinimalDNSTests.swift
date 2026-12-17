@@ -12,8 +12,7 @@ private let loggingBootstrap: Void = {
 
 @Suite("MinimalDNS")
 struct MinimalDNSTests {
-    // No "1.1.1.1" until I get TCP fallback, it throws spurious TC.
-    private func makeDNS(servers: [String] = ["8.8.8.8"]) async throws -> MinimalDNS {
+    private func makeDNS(servers: [String] = ["1.1.1.1"]) async throws -> MinimalDNS {
         _ = loggingBootstrap
         return try await MinimalDNS(servers: servers, logger: Logger(label: "MinimalDNSTests"))
     }

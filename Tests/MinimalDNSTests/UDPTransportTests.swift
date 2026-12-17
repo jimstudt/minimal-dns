@@ -310,3 +310,191 @@ struct UDPTransportTests {
         Issue.record("Resolver socket remained open after teardown")
     }
 }
+
+extension UDPTransportTests {
+    enum FallbackCase: CaseIterable, Sendable {
+        case firstTC, secondTC, bothSilent, secondUDP, cancel, stalled, wrongID, tcpTC, earlyEOF, capacity
+        case refusedConnect, cancelDuringReadiness
+    }
+
+    private func eventually(_ operation: () -> Int32) async throws -> Int32 {
+        let deadline = ContinuousClock.now + .seconds(3)
+        while true {
+            let result = operation()
+            if result >= 0 { return result }
+            try #require(errno == EAGAIN || errno == EWOULDBLOCK)
+            try #require(ContinuousClock.now < deadline)
+            try await Task.sleep(for: .milliseconds(2))
+        }
+    }
+
+    private func readBytes(_ fd: Int32, count: Int) async throws -> [UInt8] {
+        var bytes: [UInt8] = []
+        for _ in 0..<count {
+            var byte: UInt8 = 0
+            let n = try await eventually { Int32(recv(fd, &byte, 1, Int32(MSG_DONTWAIT))) }
+            try #require(n == 1)
+            bytes.append(byte)
+        }
+        return bytes
+    }
+
+    private func checkCapacity(_ dns: MinimalDNS, udp: Int32, listener: Int32) async throws {
+        var tasks: [Task<[DNSResult], any Error>] = []
+        var connections: [Int32] = []
+        defer {
+            for task in tasks { task.cancel() }
+            for fd in connections { close(fd) }
+        }
+        // Hold 16 clients waiting for the first byte of the length prefix.
+        // The next lookup must fail promptly, then cancellation must free a slot.
+        for index in 0..<18 {
+            let task = Task { try await dns.lookup(name: "slot\(index).test") }
+            tasks.append(task)
+            var client = sockaddr_in()
+            var packet = try await receiveQuery(udp, from: &client)
+            packet[2] |= 0x82
+            try sendReply(packet, from: udp, to: client)
+            if index == 16 {
+                await #expect(throws: MinimalDNS.Error.serverFailure) { try await task.value }
+                tasks[0].cancel()
+                await #expect(throws: CancellationError.self) { try await tasks[0].value }
+            } else {
+                let fd = try await eventually { accept(listener, nil, nil) }
+                connections.append(fd)
+                _ = try await readBytes(fd, count: packet.count + 2)
+            }
+        }
+        for task in tasks { task.cancel() }
+        for task in tasks { _ = await task.result }
+        for fd in connections {
+            var byte: UInt8 = 0
+            let eof = try await eventually { Int32(recv(fd, &byte, 1, Int32(MSG_DONTWAIT))) }
+            #expect(eof == 0)
+        }
+    }
+
+    @Test(arguments: FallbackCase.allCases)
+    func fallback(_ scenario: FallbackCase) async throws {
+        let udp = try udpSocket()
+        defer { close(udp) }
+        let port = try bindLoopback(udp)
+#if canImport(Darwin)
+        let listener = socket(AF_INET, SOCK_STREAM, 0)
+#else
+        let listener = socket(AF_INET, Int32(SOCK_STREAM.rawValue), 0)
+#endif
+        try #require(listener >= 0)
+        var listenerOpen = true
+        defer { if listenerOpen { close(listener) } }
+        _ = try bindLoopback(listener, port: port)
+        try #require(fcntl(listener, F_SETFL, O_NONBLOCK) == 0)
+        if scenario == .refusedConnect {
+            // On macOS a bound, non-listening socket can silently drop SYNs.
+            close(listener)
+            listenerOpen = false
+        } else {
+            try #require(listen(listener, 1) == 0)
+        }
+
+        let dns = try await MinimalDNS(servers: ["127.0.0.1"], port: port,
+                                       logger: Logger(label: "fallback"))
+        if scenario == .capacity {
+            return try await checkCapacity(dns, udp: udp, listener: listener)
+        }
+        let lookup = Task { try await dns.lookup(name: "example.test") }
+        defer { lookup.cancel() }
+        var client = sockaddr_in()
+        var query = try await receiveQuery(udp, from: &client)
+        #expect(Array(query.suffix(8).prefix(2)) == [0x10, 0])
+        if [.secondTC, .bothSilent, .secondUDP].contains(scenario) {
+            query = try await receiveQuery(udp, from: &client)
+            #expect(Array(query.suffix(8).prefix(2)) == [0x04, 0xd0])
+        }
+        if scenario == .secondUDP {
+            query[2] |= 0x80
+            try sendReply(query, from: udp, to: client)
+            let results = try await lookup.value
+            #expect(results.count == 1)
+            return
+        }
+        if scenario != .bothSilent {
+            query[2] |= 0x82
+            query.removeLast() // TC with an incomplete OPT record
+            try sendReply(query, from: udp, to: client)
+        }
+        if scenario == .refusedConnect {
+            await #expect(throws: MinimalDNS.Error.serverFailure) { try await lookup.value }
+            return
+        }
+        let fd = try await eventually { accept(listener, nil, nil) }
+        defer { close(fd) }
+        var byte: UInt8 = 0
+        #expect(recv(udp, &byte, 1, Int32(MSG_DONTWAIT)) == -1) // TC skipped further UDP
+        var prefix = try await readBytes(fd, count: 2)
+        let length = Int(prefix[0]) << 8 | Int(prefix[1])
+        try #require(length >= 12 && length < 512)
+        var reply = try await readBytes(fd, count: length)
+        reply[2] |= 0x80
+        if scenario == .firstTC {
+            // 256 compressed A records exceed even the larger UDP buffer.
+            reply[6] = 1
+            reply.removeLast(11) // replace OPT with the answer section
+            reply[11] = 0
+            for octet in UInt8.min...UInt8.max {
+                reply += [0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, octet]
+            }
+            prefix = [UInt8(reply.count >> 8), UInt8(truncatingIfNeeded: reply.count)]
+        }
+        if scenario == .wrongID { reply[0] ^= 1 }
+        if scenario == .tcpTC { reply[2] |= 2 }
+#if canImport(Darwin)
+        var enabled: Int32 = 1
+        try #require(setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, 4) == 0)
+        let flags = Int32(MSG_DONTWAIT)
+#else
+        let flags = Int32(MSG_DONTWAIT | MSG_NOSIGNAL)
+#endif
+        try #require(send(fd, prefix, 1, flags) == 1)
+        // Race cancellation against delivery of the first byte, or allow
+        // the client to rearm a read source for the second byte.
+        if scenario != .cancelDuringReadiness {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        switch scenario {
+        case .cancel, .cancelDuringReadiness:
+            lookup.cancel()
+            await #expect(throws: CancellationError.self) { try await lookup.value }
+        case .earlyEOF:
+            try #require(shutdown(fd, Int32(SHUT_WR)) == 0)
+            await #expect(throws: MinimalDNS.Error.serverFailure) { try await lookup.value }
+        case .stalled:
+            let partial = [prefix[1]] + reply.prefix(5)
+            try #require(send(fd, partial, partial.count, flags) == partial.count)
+            await #expect(throws: MinimalDNS.Error.timeout) { try await lookup.value }
+        default:
+            let rest = [prefix[1]] + reply
+            try #require(send(fd, rest, rest.count, flags) == rest.count)
+            if scenario == .wrongID {
+                await #expect(throws: MinimalDNS.Error.serverFailure) { try await lookup.value }
+            } else if scenario == .tcpTC {
+                await #expect(throws: MinimalDNS.Error.truncated) { try await lookup.value }
+            } else {
+                let results = try await lookup.value
+                #expect(results.count == 1)
+                if scenario == .firstTC {
+                    #expect(results.first?.records.count == 256)
+                }
+            }
+        }
+        // A completed lookup must release its connection while the resolver is alive.
+        let eof = try await eventually {
+            let count = recv(fd, &byte, 1, Int32(MSG_DONTWAIT))
+            // Cancellation before consuming the first byte can cause a reset.
+            if scenario == .cancelDuringReadiness && count < 0 && errno == ECONNRESET { return 0 }
+            return Int32(count)
+        }
+        #expect(eof == 0)
+        withExtendedLifetime(dns) {}
+    }
+}
